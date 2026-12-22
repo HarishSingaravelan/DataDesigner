@@ -12,6 +12,7 @@ import pytest
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.processors import SchemaTransformProcessorConfig
 from data_designer.config.run_config import RunConfig
+from data_designer.engine.processing.ginja.exceptions import UserTemplateError
 from data_designer.engine.processing.processors.schema_transform import SchemaTransformProcessor
 from data_designer.engine.resources.resource_provider import ResourceProvider
 from data_designer.engine.storage.artifact_storage import BatchStage
@@ -219,6 +220,12 @@ def test_process_after_batch_with_mixed_special_characters(stub_processor: Schem
             [{"first_item": "alpha"}],
             id="list-indexing",
         ),
+        pytest.param(
+            {"user": [json.dumps({"name": 'Ann "A" Lee'})]},
+            {"name": '{{ user["name"] }}', "messages": [{"role": "user", "content": 'Hi {{ user["name"] }}'}]},
+            [{"name": 'Ann "A" Lee', "messages": [{"role": "user", "content": 'Hi Ann "A" Lee'}]}],
+            id="double-quoted-key",
+        ),
     ],
 )
 def test_process_after_batch_with_nested_field_access(
@@ -275,6 +282,42 @@ def test_process_after_batch_scalar_strings(
     written: pd.DataFrame = processor.artifact_storage.write_batch_to_parquet_file.call_args.kwargs["dataframe"]
 
     assert written.to_dict(orient="records") == expected_records
+
+
+@pytest.mark.parametrize(
+    ("template", "value", "expected"),
+    [
+        pytest.param('{% if col == "a" %}yes{% else %}no{% endif %}', "a", "yes", id="double-quoted-comparison"),
+        pytest.param("{% if col == 'it\\'s' %}yes{% else %}no{% endif %}", "it's", "yes", id="escaped-quote"),
+        pytest.param('{{ "a\\nb" }}', "a", "a\nb", id="newline-in-literal"),
+        pytest.param('say "{{ col }}"\n\\ é\n', 'x"y', 'say "x"y"\n\\ é\n', id="special-characters-around-tag"),
+        pytest.param('{{ "}}" }}', "a", "}}", id="closing-braces-in-literal"),
+    ],
+)
+def test_process_after_batch_keeps_jinja_tags_as_written(
+    template: str, value: str, expected: str, stub_resource_provider: ResourceProvider
+) -> None:
+    """Quotes, backslashes and newlines in Jinja tags are not JSON-escaped; the text around the tags is."""
+    stub_resource_provider.artifact_storage = Mock()
+    processor = SchemaTransformProcessor(
+        config=SchemaTransformProcessorConfig(template={"out": template}, name="quotes_test"),
+        resource_provider=stub_resource_provider,
+    )
+
+    processor.process_after_batch(lazy.pd.DataFrame({"col": [value]}), current_batch_number=0)
+    written: pd.DataFrame = processor.artifact_storage.write_batch_to_parquet_file.call_args.kwargs["dataframe"]
+
+    assert written.to_dict(orient="records") == [{"out": expected}]
+
+
+def test_process_after_batch_reports_malformed_template(stub_resource_provider: ResourceProvider) -> None:
+    processor = SchemaTransformProcessor(
+        config=SchemaTransformProcessorConfig(template={"out": '{{ col["a" }}'}, name="malformed_test"),
+        resource_provider=stub_resource_provider,
+    )
+
+    with pytest.raises(UserTemplateError):
+        processor.process_after_batch(lazy.pd.DataFrame({"col": ["a"]}), current_batch_number=0)
 
 
 def test_process_after_batch_preview_mode_writes_single_file(

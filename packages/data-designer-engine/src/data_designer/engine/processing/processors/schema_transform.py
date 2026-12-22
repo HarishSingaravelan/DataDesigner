@@ -6,7 +6,10 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any
+
+from jinja2 import Environment, TemplateSyntaxError
 
 from data_designer.config.processors import SchemaTransformProcessorConfig
 from data_designer.config.utils.misc import extract_keywords_from_jinja2_template
@@ -21,6 +24,32 @@ if TYPE_CHECKING:
     import pandas as pd
 
 logger = logging.getLogger(__name__)
+
+_JSON_STRING_PATTERN = re.compile(r'"(?:[^"\\]|\\.)*"')
+# Only used to split templates into tokens, never to render them.
+_LEXER_ENVIRONMENT = Environment(keep_trailing_newline=True)
+
+
+def _dump_template(template: dict[str, Any]) -> str:
+    """Serialize a template to JSON, keeping its Jinja tags as the user wrote them.
+
+    ``json.dumps`` alone also escapes the quotes, backslashes and newlines inside
+    ``{{ ... }}`` and ``{% ... %}``, so ``{{ col["key"] }}`` would no longer be valid
+    Jinja. Only the text around the tags ends up in the rendered JSON as is; the
+    values the tags produce are escaped by ``_escape_value_for_json``.
+    """
+    return _JSON_STRING_PATTERN.sub(_unescape_jinja_tags, json.dumps(template))
+
+
+def _unescape_jinja_tags(json_string: re.Match[str]) -> str:
+    source = json.loads(json_string.group())
+    try:
+        tokens = list(_LEXER_ENVIRONMENT.lex(source))
+    except TemplateSyntaxError:
+        # Leave malformed templates for the renderer's own validation to report.
+        return json_string.group()
+    content = "".join(json.dumps(text)[1:-1] if kind == "data" else text for _, kind, text in tokens)
+    return f'"{content}"'
 
 
 def _escape_value_for_json(value: Any) -> str:
@@ -52,7 +81,7 @@ class SchemaTransformProcessor(WithJinja2UserTemplateRendering, Processor[Schema
 
     @property
     def template_as_str(self) -> str:
-        return json.dumps(self.config.template)
+        return _dump_template(self.config.template)
 
     @functools.cached_property
     def template_context(self) -> TemplateContextPreparer:
